@@ -1,5 +1,6 @@
 #include "depthimage_to_laserscan_slice/depthimage_to_laserscan_slice.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace depthimage_to_laserscan_slice {
@@ -25,7 +26,7 @@ DepthimageToLaserscanSlice::DepthimageToLaserscanSlice(int width, int height,
 
 void DepthimageToLaserscanSlice::convert(const uint8_t *depth, size_t step,
                                          std::vector<float> &ranges) const {
-  ranges.assign(width_, INFINITY);
+  std::vector<float> column_ranges(width_, INFINITY);
 
   // The image is upside down: walk the pixels from the last one backwards.
   const double *pcoeff = coeff_.data();
@@ -39,14 +40,24 @@ void DepthimageToLaserscanSlice::convert(const uint8_t *depth, size_t step,
       auto y = d * *(pcoeff++);
       // store minimum range with valid conditions
       if (lower_height_ < y && y < upper_height_ && lower_range_ < range &&
-          range < upper_range_ && range < ranges[u])
-        ranges[u] = range;
+          range < upper_range_ && range < column_ranges[u])
+        column_ranges[u] = range;
     }
+  }
+
+  ranges.assign(width_, INFINITY);
+  for (int i = 0; i < width_; ++i) {
+    if (source_columns_[i] >= 0) ranges[i] = column_ranges[source_columns_[i]];
   }
 }
 
 void DepthimageToLaserscanSlice::initialize_coefficient() {
-  angles_ = std::make_shared<std::vector<float>>(width_, 0);
+  std::vector<double> column_angles(width_, 0);
+
+  // convert() reads the image turned by 180 degrees, so the lens centre is
+  // turned too.
+  const double cx = width_ - 1 - cx_;
+  const double cy = height_ - 1 - cy_;
 
   coeff_.resize(2 * width_ * height_);
   auto *pcoeff = coeff_.data();
@@ -59,8 +70,8 @@ void DepthimageToLaserscanSlice::initialize_coefficient() {
 
       // camera coordinate
       // (x: right, y: down, z: optical)
-      auto x_cam = (u - cx_) / fx_ / factor_;
-      auto y_cam = (v - cy_) / fy_ / factor_;
+      auto x_cam = (u - cx) / fx_ / factor_;
+      auto y_cam = (v - cy) / fy_ / factor_;
       auto z_cam = 1.0 / factor_;
 
       // base coordinate
@@ -69,8 +80,35 @@ void DepthimageToLaserscanSlice::initialize_coefficient() {
       auto y = -x_cam;
       z = -(y_cam * c_pitch - z_cam * s_pitch);
       range = sqrt(x * x + y * y);
-      if (v == int(height_ / 2)) (*angles_)[u] = atan2(y, x);
+      if (v == int(height_ / 2)) column_angles[u] = atan2(y, x);
     }
+  }
+  initialize_rays(column_angles);
+}
+
+void DepthimageToLaserscanSlice::initialize_rays(
+    const std::vector<double> &column_angles) {
+  // A LaserScan has evenly spaced rays, and the readers of the upside-down scan
+  // reverse the ranges but keep the angles, so the angles must be symmetric.
+  // The columns are neither when the lens centre is off the image centre.
+  const double max_angle =
+      std::max(std::abs(column_angles.front()), std::abs(column_angles.back()));
+  const double increment = 2 * max_angle / (width_ - 1);
+
+  angles_ = std::make_shared<std::vector<float>>(width_, 0);
+  source_columns_.assign(width_, -1);
+  int u = 0;
+  for (int i = 0; i < width_; ++i) {
+    // from left (positive) to right, as the columns
+    const double angle = max_angle - i * increment;
+    (*angles_)[i] = angle;
+    while (u + 1 < width_ && std::abs(column_angles[u + 1] - angle) <
+                                 std::abs(column_angles[u] - angle))
+      ++u;
+    // The camera sees less on the side that is nearer to the lens centre.
+    if (angle <= column_angles.front() + increment / 2 &&
+        angle >= column_angles.back() - increment / 2)
+      source_columns_[i] = u;
   }
 }
 
